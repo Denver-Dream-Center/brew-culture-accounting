@@ -373,7 +373,7 @@
   <input type="file" id="import-file-input" accept=".json" style="display:none" onchange="importData(this)">
   <input type="file" id="loyalty-file-input" accept=".xlsx,.xls" style="display:none" onchange="handleLoyaltyFile(this)">
   <input type="file" id="repo-file-input" accept=".csv,.xlsx" style="display:none" onchange="handleRepoFile(this)">
-  <input type="file" id="ledger-file-input" accept=".xlsx,.xls" style="display:none" onchange="handleLedgerFile(this)">
+  <input type="file" id="ledger-file-input" accept=".xlsx,.xls,.csv" style="display:none" onchange="handleLedgerFile(this)">
   <div class="main">
     <div class="topbar">
       <div>
@@ -8008,13 +8008,26 @@ function ledgerDateToISO(val){
   return '';
 }
 
-// Bank -> account-number mapping for the raw "Account History" bank export
-// format (it has no Bank column of its own, just a masked account number
-// like "******5577"). Extend this when another account starts using this
-// upload path.
+// Bank -> account-number mapping, keyed by the last 4 digits of the
+// account number (not the full string) so it matches both the "Account
+// History" export's masked number ("******5577") and the "Balance
+// Reporting" export's full number (8010002695577, which SheetJS may also
+// hand back as a plain JS number) -- see bankForAccountNumber. Extend this
+// when another account starts using either upload path.
 var LEDGER_ACCOUNT_BANK_MAP = {
-  '******5577': 'SouthState Bank'
+  '5577': 'SouthState Bank'
 };
+
+// SheetJS can return an all-digit cell (the Balance Reporting file's full
+// account number) as a JS number rather than a string, so this always
+// stringifies first before stripping non-digits -- a masked value like
+// "******5577" and a full one like 8010002695577 both resolve to the same
+// last-4-digit key.
+function bankForAccountNumber(val){
+  var digits = String(val===null||val===undefined?'':val).replace(/[^0-9]/g, '');
+  var last4 = digits.slice(-4);
+  return LEDGER_ACCOUNT_BANK_MAP[last4] || null;
+}
 
 function processLedgerFile(file){
   showLoadingOverlay('Reading ledger file...');
@@ -8024,18 +8037,39 @@ function processLedgerFile(file){
       // cellDates OFF — see parseCloverXLSX for why (SheetJS's Date
       // conversion is anchored to the runtime's local timezone, which we
       // can't guarantee matches Denver). Raw numeric serials only.
+      // SheetJS auto-detects CSV content the same way it detects xlsx/xls
+      // binary content when given type:'array' -- same pattern already
+      // used for the Card Ledger's CSV upload -- so no separate read path
+      // is needed for the new CSV format.
       var wb = XLSX.read(e.target.result, {type:'array', cellDates:false});
       var ws = wb.Sheets['Bank Ledger'] || wb.Sheets[wb.SheetNames[0]];
       var headerRow = (XLSX.utils.sheet_to_json(ws, {header:1, range:0})[0]) || [];
-      // The bank's own raw "Account History" export (Post Date/Debit/Credit/
-      // Balance columns, no banner, no Row ID) is the normal upload source
-      // now. The older format -- this app's own prior "Bank Ledger"
-      // re-export, with a 3-row banner and a Row ID column -- is still
-      // accepted for backward compatibility.
+      // Three recognized layouts, checked in order of how distinctive their
+      // header columns are: the bank's raw "Account History" export
+      // (Post Date/Debit/Credit/Balance, no banner, no Row ID); the bank's
+      // raw "Balance Reporting" export (Date/Debit Amount/Credit Amount/
+      // Memo, full account number, a Balance on every row); and the
+      // older format -- this app's own prior "Bank Ledger" re-export, with
+      // a 3-row banner and a Row ID column -- still accepted for backward
+      // compatibility. Anything else is reported, not silently mis-parsed.
       if(headerRow.indexOf('Post Date') !== -1 && headerRow.indexOf('Account Number') !== -1){
         processAccountHistoryWorkbook(ws);
+      } else if(headerRow.indexOf('Account Number') !== -1 && headerRow.indexOf('Date') !== -1
+          && headerRow.indexOf('Debit Amount') !== -1 && headerRow.indexOf('Credit Amount') !== -1
+          && headerRow.indexOf('Memo') !== -1){
+        processBalanceReportingWorkbook(ws);
       } else {
-        processOldFormatLedgerWorkbook(ws);
+        // The old format's real header row isn't at the top of the sheet --
+        // it's preceded by a 3-row banner (title, subtitle, header), the
+        // same offset processOldFormatLedgerWorkbook itself skips past via
+        // range:2 -- so it has to be checked at that offset, not row 0.
+        var oldFormatHeaderRow = (XLSX.utils.sheet_to_json(ws, {header:1, range:2})[0]) || [];
+        if(oldFormatHeaderRow.indexOf('Row ID') !== -1 && oldFormatHeaderRow.indexOf('Payment Date') !== -1){
+          processOldFormatLedgerWorkbook(ws);
+        } else {
+          hideLoadingOverlay();
+          showToast('Unrecognized bank file layout: ' + headerRow.slice(0,5).join(', '), 'warn');
+        }
       }
     } catch(err){
       hideLoadingOverlay();
@@ -8121,7 +8155,7 @@ function processAccountHistoryWorkbook(ws){
       return null;
     }
     var acctNum = String(r['Account Number']||'').trim();
-    var bank = LEDGER_ACCOUNT_BANK_MAP[acctNum];
+    var bank = bankForAccountNumber(acctNum);
     if(!bank){
       unmappedAccounts[acctNum] = true;
       return null;
@@ -8229,7 +8263,18 @@ function classifyAccountHistoryRows(parsed){
 
 var _accountHistoryNewRows = null;
 
-function renderAccountHistoryPreview(parsed, pendingSkipped){
+// opts (optional) lets a sibling format (Balance Reporting) reuse this same
+// preview/overlap UI without touching this function's behavior for the
+// existing Account History call site, which passes no opts at all:
+//   formatLabel  - text shown in the modal-sub next to the date range
+//   confirmFn    - name of the global function the Confirm button calls
+//   extraHtml(c) - extra HTML (e.g. the Balance Reporting balance-chain
+//                  check) inserted right after the overlap-check block;
+//                  receives the already-computed classification `c` so
+//                  callers never have to classify a second time
+//   footnoteHtml - extra HTML appended after the pending-rows footnote
+function renderAccountHistoryPreview(parsed, pendingSkipped, opts){
+  opts = opts || {};
   var c = classifyAccountHistoryRows(parsed);
   _accountHistoryNewRows = c.newRows;
 
@@ -8242,6 +8287,8 @@ function renderAccountHistoryPreview(parsed, pendingSkipped){
       ? '<div class="alert alert-inv">Overlap confirmed: ' + c.overlapRows.length + ' row(s) already in the ledger match exactly — net ' + fmt(c.existingOverlapNet) + ' both in this file and already recorded.</div>'
       : '<div class="alert" style="background:var(--red-lo);border:1px solid #EAB5B1;color:var(--red)">Overlap MISMATCH: this file’s overlapping rows net ' + fmt(c.fileOverlapNet) + ', but what’s already recorded for those same dates nets ' + fmt(c.existingOverlapNet) + ' — a ' + fmt(Math.abs(c.fileOverlapNet-c.existingOverlapNet)) + ' difference. Review before importing — something may have changed or been missed.</div>');
 
+  var extraHtml = opts.extraHtml ? opts.extraHtml(c) : '';
+
   var startRowHtml = c.firstNewRow
     ? '<div style="font-size:12px;color:var(--ink-mid);margin-top:8px">New transactions begin <strong>' + fmtDate(c.firstNewRow.pmnt_date) + '</strong> — "' + c.firstNewRow.customer_vendor + '" (' + fmt(Math.abs(c.firstNewRow.gross_amount)) + '), through ' + fmtDate(c.lastNewRow.pmnt_date) + '.</div>'
     : '<div style="font-size:12px;color:var(--ink-mid);margin-top:8px">No new transactions to import — every posted row in this file is already in the ledger.</div>';
@@ -8250,11 +8297,14 @@ function renderAccountHistoryPreview(parsed, pendingSkipped){
     ? '<div style="font-size:12px;color:var(--amber-dark,#8a6500);margin-top:8px">' + pendingSkipped + ' pending (not yet posted) row(s) skipped — re-upload once the bank marks them Posted.</div>'
     : '';
 
+  var formatLabel = opts.formatLabel || 'SouthState Account History file';
+  var confirmFn = opts.confirmFn || 'confirmAccountHistoryImport';
+
   openModal(
     '<div class="modal" style="max-width:640px">' +
       '<div class="modal-header">' +
         '<div><div class="modal-title">Confirm Ledger Import</div>' +
-        '<div class="modal-sub">' + fmtDate(dateMin) + ' — ' + fmtDate(dateMax) + '</div></div>' +
+        '<div class="modal-sub">' + formatLabel + ' · ' + fmtDate(dateMin) + ' — ' + fmtDate(dateMax) + '</div></div>' +
         '<button class="close-btn" onclick="_accountHistoryNewRows=null;closeModal()">&#215;</button>' +
       '</div>' +
       '<div class="modal-body">' +
@@ -8263,12 +8313,14 @@ function renderAccountHistoryPreview(parsed, pendingSkipped){
           '<strong>' + c.newRows.length + ' new</strong>, ' + c.overlapRows.length + ' already in the ledger (skipped, not re-imported)' +
         '</div>' +
         balanceHtml +
+        extraHtml +
         startRowHtml +
         pendingHtml +
+        (opts.footnoteHtml || '') +
       '</div>' +
       '<div class="modal-footer">' +
         '<button class="btn btn-ghost" onclick="_accountHistoryNewRows=null;closeModal()">Cancel</button>' +
-        '<button class="btn btn-primary" ' + (c.newRows.length===0?'disabled':'') + ' onclick="confirmAccountHistoryImport()">&#10003; Import ' + c.newRows.length + ' New Row' + (c.newRows.length!==1?'s':'') + '</button>' +
+        '<button class="btn btn-primary" ' + (c.newRows.length===0?'disabled':'') + ' onclick="' + confirmFn + '()">&#10003; Import ' + c.newRows.length + ' New Row' + (c.newRows.length!==1?'s':'') + '</button>' +
       '</div>' +
     '</div>'
   );
@@ -8317,6 +8369,230 @@ async function confirmAccountHistoryImport(){
 
   if(errors > 0){
     showToast('Import completed with ' + errors + ' chunk error(s) — check console', 'warn');
+  } else {
+    showToast('Imported ' + toInsert.length + ' new ledger row(s)');
+  }
+  renderSidebar();
+  if(currentView === 'bank-ledger') renderBankLedger();
+}
+
+// ── SOUTHSTATE "BALANCE REPORTING" CSV ──────────────────────────────────
+// A second raw export format for the same SouthState account, newest-first
+// like Account History, but with a Balance on every row -- which lets the
+// preview independently confirm the file against what's already recorded,
+// not just the overlap-row check both formats share. Reuses
+// classifyAccountHistoryRows/ledgerRowDedupeKey/renderAccountHistoryPreview
+// as-is (same output row shape, same dedupe key); only row_id assignment
+// (reverse file order, so same-day rows land in the bank's true sequence)
+// and the extra balance-chain check are specific to this format, so they
+// live in their own confirm/render functions rather than touching the
+// Account History ones.
+
+// Net of gross_amount for `bank`'s rows in REV.bankLedger, optionally only
+// those dated before `beforeDate` -- the running ledger total this format's
+// Balance column can be checked against (bank_ledger carries no running
+// balance of its own; it's always derived by summing gross_amount).
+function bankLedgerNetForBank(bank, beforeDate){
+  return Math.round(REV.bankLedger.reduce(function(s,r){
+    if(r.bank !== bank) return s;
+    if(beforeDate && !(r.pmnt_date < beforeDate)) return s;
+    return s + (parseFloat(r.gross_amount)||0);
+  }, 0) * 100) / 100;
+}
+
+function processBalanceReportingWorkbook(ws){
+  var rows = XLSX.utils.sheet_to_json(ws, {raw:true, defval:'', range:0});
+  var unmappedAccounts = {};
+  var invalidSkipped = 0;
+
+  // File order (newest first) is preserved here -- needed both for the
+  // balance-chain check and for assigning row_id in reverse on confirm.
+  var parsedAll = rows.map(function(r){
+    var dateISO = ledgerDateToISO(r['Date']);
+    if(!dateISO) return null;
+    var bank = bankForAccountNumber(r['Account Number']);
+    if(!bank){
+      unmappedAccounts[String(r['Account Number'])] = true;
+      return null;
+    }
+    var debit = Number(r['Debit Amount']) || 0;
+    var credit = Number(r['Credit Amount']) || 0;
+    var hasDebit = debit > 0, hasCredit = credit > 0;
+    if(hasDebit === hasCredit){ invalidSkipped++; return null; } // both zero or both non-zero -- neither is the unused-side convention this file uses
+    var descType = String(r['Description']||'').trim();
+    var isCheck = String(r['Code']||'').trim() === '475' || descType === 'Check Paid';
+    var memoText = String(r['Memo']||'').trim();
+    var balRaw = r['Balance'];
+    return {
+      pmnt_date: dateISO,
+      bank: bank,
+      customer_vendor: isCheck ? 'Check' : (memoText || descType),
+      description: '',
+      trans_type: hasDebit ? 'Debit' : 'Credit',
+      gross_amount: hasDebit ? -debit : credit,
+      ck_num: isCheck ? String(r['Reference']||'').trim() : '',
+      era: 'dc',
+      stmt_type: '', stmt_sec: '', stmt_category: '', account: '', note: '',
+      _bankBalance: typeof balRaw === 'number' ? balRaw : parseFloat(balRaw)
+    };
+  }).filter(Boolean);
+
+  hideLoadingOverlay();
+
+  var unmappedList = Object.keys(unmappedAccounts);
+  if(unmappedList.length > 0){
+    showToast('Unrecognized account number(s): ' + unmappedList.join(', ') + ' — add them to LEDGER_ACCOUNT_BANK_MAP before this file can be imported.', 'warn');
+    return;
+  }
+  if(parsedAll.length === 0){
+    showToast(invalidSkipped > 0
+      ? 'No valid rows found in file (' + invalidSkipped + ' invalid row(s) skipped).'
+      : 'No valid rows found in file', 'warn');
+    return;
+  }
+
+  renderBalanceReportingPreview(parsedAll, invalidSkipped);
+}
+
+// All rows in `parsedAll` carry the file's own running balance
+// (_bankBalance) newest-first. Checks: (1) the file's own internal chain
+// (each row's balance = the next OLDER row's balance + its credit - its
+// debit); (2) the file's stated opening balance against the ledger's own
+// cumulative total for this bank before the file's earliest date; (3) the
+// file's ending balance (newest row) against what the ledger's cumulative
+// total for this bank WOULD be once the new rows are added (set by the
+// caller as fileCheck.projectedEnding, since that needs the overlap/new
+// classification this function doesn't have).
+function computeBalanceReportingFileCheck(parsedAll, bank){
+  var chainBreakIdx = -1;
+  for(var i = 0; i < parsedAll.length - 1; i++){
+    var newer = parsedAll[i], older = parsedAll[i+1];
+    var credit = newer.trans_type === 'Credit' ? Math.abs(newer.gross_amount) : 0;
+    var debit = newer.trans_type === 'Debit' ? Math.abs(newer.gross_amount) : 0;
+    var expected = Math.round((older._bankBalance + credit - debit) * 100) / 100;
+    if(Math.abs(expected - newer._bankBalance) >= 0.005){ chainBreakIdx = i; break; }
+  }
+
+  var oldest = parsedAll[parsedAll.length-1];
+  var oldestCredit = oldest.trans_type==='Credit' ? Math.abs(oldest.gross_amount) : 0;
+  var oldestDebit = oldest.trans_type==='Debit' ? Math.abs(oldest.gross_amount) : 0;
+  var fileOpening = Math.round((oldest._bankBalance - oldestCredit + oldestDebit) * 100) / 100;
+
+  return {
+    bank: bank,
+    chainBreakIdx: chainBreakIdx,
+    chainBreakRow: chainBreakIdx >= 0 ? parsedAll[chainBreakIdx] : null,
+    fileOpening: fileOpening,
+    ledgerOpening: bankLedgerNetForBank(bank, oldest.pmnt_date),
+    fileEnding: parsedAll[0]._bankBalance,
+    projectedEnding: null // filled in by the caller once it knows which rows are new
+  };
+}
+
+function renderBalanceReportingCheckHtml(fileCheck){
+  var chainHtml = fileCheck.chainBreakIdx >= 0
+    ? '<div class="alert" style="background:var(--red-lo);border:1px solid #EAB5B1;color:var(--red);margin-top:8px">Balance chain breaks at ' + fmtDate(fileCheck.chainBreakRow.pmnt_date) + ' — "' + fileCheck.chainBreakRow.customer_vendor + '" (' + fmt(Math.abs(fileCheck.chainBreakRow.gross_amount)) + '). Review the file before importing.</div>'
+    : '<div style="font-size:12px;color:var(--green);margin-top:8px">File balance chain checks out on every row.</div>';
+
+  var openDiff = Math.round((fileCheck.fileOpening - fileCheck.ledgerOpening) * 100) / 100;
+  var openHtml = Math.abs(openDiff) < 0.005
+    ? '<div style="font-size:12px;color:var(--green);margin-top:4px">Opening balance ties to the bank: ' + fmt(fileCheck.fileOpening) + '.</div>'
+    : '<div style="font-size:12px;color:var(--amber-dark,#8a6500);margin-top:4px">Opening balance does not tie — file says ' + fmt(fileCheck.fileOpening) + ', ledger says ' + fmt(fileCheck.ledgerOpening) + ' (difference ' + fmt(Math.abs(openDiff)) + ').</div>';
+
+  var endDiff = Math.round((fileCheck.projectedEnding - fileCheck.fileEnding) * 100) / 100;
+  var endHtml = Math.abs(endDiff) < 0.005
+    ? '<div style="font-size:12px;color:var(--green);margin-top:4px">Ledger would end at ' + fmt(fileCheck.projectedEnding) + '; bank says ' + fmt(fileCheck.fileEnding) + '.</div>'
+    : '<div style="font-size:12px;color:var(--amber-dark,#8a6500);margin-top:4px">Ledger would end at ' + fmt(fileCheck.projectedEnding) + '; bank says ' + fmt(fileCheck.fileEnding) + ' (difference ' + fmt(Math.abs(endDiff)) + ').</div>';
+
+  return chainHtml + openHtml + endHtml;
+}
+
+// Set by renderBalanceReportingPreview, read by confirmBalanceReportingImport
+// once the import actually completes, so the post-import warning toast
+// compares the bank's claimed ending balance against what's really in the
+// ledger now -- not a prediction made before the insert ran.
+var _pendingBalanceReportingCheck = null;
+
+function renderBalanceReportingPreview(parsedAll, invalidSkipped){
+  var bank = parsedAll[0].bank;
+  // "Skip the block, with no message, if the file has no Balance values" --
+  // detected from the newest row; in practice either every row has one or
+  // none do.
+  var hasBalances = !isNaN(parsedAll[0]._bankBalance);
+  _pendingBalanceReportingCheck = null;
+
+  renderAccountHistoryPreview(parsedAll, 0, {
+    formatLabel: 'SouthState Balance Reporting file',
+    confirmFn: 'confirmBalanceReportingImport',
+    extraHtml: hasBalances ? function(c){
+      var fileCheck = computeBalanceReportingFileCheck(parsedAll, bank);
+      fileCheck.projectedEnding = Math.round((bankLedgerNetForBank(bank) + c.newRows.reduce(function(s,r){ return s+(parseFloat(r.gross_amount)||0); }, 0)) * 100) / 100;
+      _pendingBalanceReportingCheck = {bank: bank, fileEndingBalance: fileCheck.fileEnding};
+      return renderBalanceReportingCheckHtml(fileCheck);
+    } : null,
+    footnoteHtml:
+      (invalidSkipped > 0 ? '<div style="font-size:12px;color:var(--amber-dark,#8a6500);margin-top:8px">' + invalidSkipped + ' invalid row(s) skipped (Debit Amount and Credit Amount were both zero, or both non-zero).</div>' : '')
+      + '<div style="font-size:12px;color:var(--ink-mid);margin-top:8px">Pending rows are not included in this file type.</div>'
+  });
+}
+
+async function confirmBalanceReportingImport(){
+  if(!_accountHistoryNewRows || _accountHistoryNewRows.length === 0) return;
+  // File is newest-first; reversing gives oldest-first, so the lowest new
+  // row_id goes to the oldest row -- same-day rows then import in the
+  // bank's true sequence (computeLedgerBalances sorts by date then row_id).
+  var rows = _accountHistoryNewRows.slice().reverse();
+  var check = _pendingBalanceReportingCheck;
+  closeModal();
+  showLoadingOverlay('Importing 0 / ' + rows.length + '...');
+
+  var nextRowId = REV.bankLedger.reduce(function(m,r){ return Math.max(m, r.row_id||0); }, 0) + 1;
+  var toInsert = rows.map(function(r){
+    var rowId = nextRowId++;
+    return {
+      id: 'BL-IMPORT-' + rowId,
+      row_id: rowId,
+      pmnt_date: r.pmnt_date,
+      bank: r.bank,
+      customer_vendor: r.customer_vendor,
+      description: r.description,
+      era: r.era,
+      note: r.note,
+      stmt_type: r.stmt_type,
+      stmt_sec: r.stmt_sec,
+      stmt_category: r.stmt_category,
+      account: r.account,
+      ck_num: r.ck_num,
+      trans_type: r.trans_type,
+      gross_amount: r.gross_amount
+    };
+  });
+
+  var CHUNK = 100;
+  var errors = 0;
+  for(var i = 0; i < toInsert.length; i += CHUNK){
+    var chunk = toInsert.slice(i, i + CHUNK);
+    var res = await _sb.from('bank_ledger').upsert(chunk, {onConflict:'id'});
+    if(res.error){ console.error('ledger import chunk error', res.error); errors++; }
+    showLoadingOverlay('Importing ' + Math.min(i+CHUNK, toInsert.length) + ' / ' + toInsert.length + '...');
+  }
+
+  await loadRevData();
+  hideLoadingOverlay();
+  _accountHistoryNewRows = null;
+  _pendingBalanceReportingCheck = null;
+
+  if(errors > 0){
+    showToast('Import completed with ' + errors + ' chunk error(s) — check console', 'warn');
+  } else if(check){
+    var actualEnding = bankLedgerNetForBank(check.bank);
+    var diff = Math.round((actualEnding - check.fileEndingBalance) * 100) / 100;
+    console.log('Balance Reporting import: ledger ends at', actualEnding, '- bank file says', check.fileEndingBalance, '- difference', diff);
+    if(Math.abs(diff) >= 0.005){
+      showToast('Imported ' + toInsert.length + ' rows. Ledger ends at ' + fmt(actualEnding) + ' but the bank says ' + fmt(check.fileEndingBalance) + ' (difference ' + fmt(Math.abs(diff)) + ')', 'warn');
+    } else {
+      showToast('Imported ' + toInsert.length + ' new ledger row(s)');
+    }
   } else {
     showToast('Imported ' + toInsert.length + ' new ledger row(s)');
   }
