@@ -8127,11 +8127,45 @@ function processOldFormatLedgerWorkbook(ws){
 // imported; "Pending" rows are skipped and reported, since a pending
 // transaction can still change or reverse before it actually clears.
 // Minimal auto-categorization for recognized recurring bank description
-// text during Account History import -- the raw export otherwise leaves
-// description/account blank for every row (manual categorization). Keyed
-// on a lowercase substring of the bank's own Description column.
+// text, applied on import by both SouthState parsers (Account History's
+// own Description column, Balance Reporting's Memo/Description) -- the
+// raw exports otherwise leave description/account blank for every row
+// (manual categorization). Keyed on a lowercase substring of that text.
+//
+// Deliberately NOT included: Gold Seal Distri. Its bank description is
+// identical regardless of what was actually delivered, but the owner's
+// own historical coding splits it across Food Exp (majority), Milk Exp
+// and Chai Exp depending on the invoice -- a single rule would silently
+// mis-code the ~20% that aren't Food Exp. Left for manual coding, same as
+// today.
+//
+// `description` is left '' for any vendor whose real description text is
+// a per-transaction reference (an invoice number, a specific bill type,
+// an employee name) that can't be inferred from the vendor name alone --
+// only `account` is safe to default in those cases. Where the owner's
+// own historical coding shows one consistent label regardless of the
+// specific transaction, that label is reused here instead of guessing.
 var BL_AUTO_CODE_RULES = [
-  { match:'ewallet - divvyp divvy cred', description:'Divvy Card Payment', account:'Credit Card Payment' }
+  // Widened from the original 'ewallet - divvyp divvy cred' to the plain
+  // substring 'divvyp' -- the bank's export uses that phrase in both
+  // word orders ("Divvy Cred EWALLET - DIVVYP..." and "EWALLET - DIVVYP
+  // Divvy Cred..."), and the narrower phrase only caught one of them.
+  { match:'divvyp', description:'Divvy Card Payment', account:'Credit Card Payment' },
+  { match:'mer bnkcd deposit', description:'Daily Sales Sweep', account:'In Store Revenue' },
+  { match:'doordash', description:'Doordash Revenue', account:'Online Revenue' },
+  { match:'sanctuary chai', description:'Sanctuary Chai', account:'Chai Exp' },
+  { match:'mychai', description:'My Chai', account:'Chai Exp' },
+  { match:'sweet bloom', description:'', account:'Coffee Exp' },
+  { match:'spruce confectio', description:'', account:'Food Exp' },
+  { match:'xcel energy', description:'Electricity Bill', account:'Utilities' },
+  { match:'comcast', description:'Comcast Cable', account:'Phone & Internet' },
+  { match:'adp wage pay', description:'Payroll Expense', account:'Payroll' },
+  { match:'adp 401k', description:'401k Contribution', account:'401k Contribution' },
+  { match:'adp tax', description:'Payroll Fees / Taxes', account:'Payroll Fees / Taxes' },
+  { match:'adp payroll fees', description:'Payroll Fees / Taxes', account:'Payroll Fees / Taxes' },
+  { match:'adp pay-by-pay', description:'Payroll Fees / Taxes', account:'Payroll Fees / Taxes' },
+  { match:'co dept revenue', description:'CO Sales Tax', account:'Sales Tax' },
+  { match:'denvergov.org', description:'Denver Sales Tax', account:'Sales Tax' }
 ];
 function autoCodeBankRow(bankDescription){
   var v=(bankDescription||'').toLowerCase();
@@ -8423,16 +8457,18 @@ function processBalanceReportingWorkbook(ws){
     var isCheck = String(r['Code']||'').trim() === '475' || descType === 'Check Paid';
     var memoText = String(r['Memo']||'').trim();
     var balRaw = r['Balance'];
+    var vendorText = isCheck ? 'Check' : (memoText || descType);
+    var auto = autoCodeBankRow(vendorText);
     return {
       pmnt_date: dateISO,
       bank: bank,
-      customer_vendor: isCheck ? 'Check' : (memoText || descType),
-      description: '',
+      customer_vendor: vendorText,
+      description: auto ? auto.description : '',
       trans_type: hasDebit ? 'Debit' : 'Credit',
       gross_amount: hasDebit ? -debit : credit,
       ck_num: isCheck ? String(r['Reference']||'').trim() : '',
       era: 'dc',
-      stmt_type: '', stmt_sec: '', stmt_category: '', account: '', note: '',
+      stmt_type: '', stmt_sec: '', stmt_category: '', account: auto ? auto.account : '', note: '',
       _bankBalance: typeof balRaw === 'number' ? balRaw : parseFloat(balRaw)
     };
   }).filter(Boolean);
